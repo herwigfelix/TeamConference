@@ -88,6 +88,11 @@ pub struct InnerState {
     // (1.0 = normal). Fehlt ein Eintrag, gilt 1.0. Wird per Tastenkürzel am
     // fokussierten Nutzer gesetzt und in der UDP-Empfangsmischung angewandt.
     pub user_volumes: HashMap<i64, f32>,
+    // Lokaler Platz je Nutzer im Stereobild: user_id → -1.0 (links) bis 1.0
+    // (rechts). Fehlt ein Eintrag, bleibt der Nutzer unverändert in der Mitte.
+    pub user_pans: HashMap<i64, f32>,
+    // Nur zuhören: beim Raumbeitritt wird das Mikrofon gar nicht erst geöffnet.
+    pub listen_only: bool,
     // Zuordnung Audio-Paket-Token → user_id, abgeleitet aus den Räumen
     // (UserInfo.udp_token). Erlaubt es, eingehendes Audio einem Nutzer
     // zuzuordnen, um die lokale Pro-Nutzer-Lautstärke anzuwenden.
@@ -147,6 +152,29 @@ impl InnerState {
     /// Lokale Verstärkung für einen Nutzer (1.0 = normal), fehlt = 1.0.
     pub fn user_volume(&self, user_id: i64) -> f32 {
         self.user_volumes.get(&user_id).copied().unwrap_or(1.0)
+    }
+
+    /// Platz eines Nutzers im Stereobild (-1.0 links, 1.0 rechts), fehlt = Mitte.
+    pub fn user_pan(&self, user_id: i64) -> f32 {
+        self.user_pans.get(&user_id).copied().unwrap_or(0.0)
+    }
+
+    /// Ein Nutzer hat einen Raum betreten: Raumliste und Token-Zuordnung
+    /// nachführen (nötig für Lautstärke und Stereoplatz des Neuen).
+    pub fn add_room_user(&mut self, room_id: i64, user: crate::protocol::UserInfo) {
+        if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
+            room.users.retain(|u| u.id != user.id);
+            room.users.push(user);
+        }
+        self.rebuild_token_map();
+    }
+
+    /// Gegenstück zu `add_room_user`.
+    pub fn remove_room_user(&mut self, room_id: i64, user_id: i64) {
+        if let Some(room) = self.rooms.iter_mut().find(|r| r.id == room_id) {
+            room.users.retain(|u| u.id != user_id);
+        }
+        self.rebuild_token_map();
     }
 
     /// Token→Nutzer-Zuordnung aus den aktuellen Räumen neu aufbauen.
@@ -237,6 +265,9 @@ pub struct AppState {
     /// bricht ab, falls er sich geändert hat (z. B. weil der Nutzer in der
     /// Zwischenzeit selbst getrennt hat).
     pub connect_gen: AtomicU64,
+    /// Für welche Verbindung (`connect_gen` + 1) `udp_client::announce` gerade
+    /// läuft; 0 = für keine.
+    pub announcing: AtomicU64,
 }
 
 impl AppState {
@@ -262,6 +293,7 @@ impl AppState {
             voice_echo: AtomicBool::new(false),
             voice: Mutex::new(None),
             connect_gen: AtomicU64::new(0),
+            announcing: AtomicU64::new(0),
         }
     }
 

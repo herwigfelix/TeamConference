@@ -339,6 +339,23 @@ async fn forward_events(
                     send_audio_config(&state, rid);
                 }
             }
+            // Wer nach uns kommt oder geht: Raumliste nachführen. Ohne das
+            // kennt der Mischer seine Audio-ID nicht, und Lautstärke und
+            // Stereoplatz blieben bei ihm wirkungslos.
+            "room_user_joined" => {
+                let rid = msg.data.get("room_id").and_then(|v| v.as_i64());
+                let user = msg.data.get("user").and_then(|u| serde_json::from_value(u.clone()).ok());
+                if let (Some(rid), Some(user)) = (rid, user) {
+                    state.inner.lock().add_room_user(rid, user);
+                }
+            }
+            "room_user_left" => {
+                let rid = msg.data.get("room_id").and_then(|v| v.as_i64());
+                let uid = msg.data.get("user_id").and_then(|v| v.as_i64());
+                if let (Some(rid), Some(uid)) = (rid, uid) {
+                    state.inner.lock().remove_room_user(rid, uid);
+                }
+            }
             "room_kicked" | "room_banned" | "room_closed" | "user_kicked" | "user_banned" => {
                 // Der Server hat uns aus dem Raum genommen — lokal nachziehen.
                 {
@@ -737,6 +754,22 @@ pub extern "C" fn tc_set_user_volume(user_id: i64, gain: f32) {
     with_core!(c, (), {
         c.state.inner.lock().user_volumes.insert(user_id, gain.clamp(0.0, 2.0));
     })
+}
+
+/// Platz eines Nutzers im Stereobild: -1.0 ganz links, 0.0 Mitte, 1.0 ganz
+/// rechts. Gilt nur lokal und lässt sich laufend ändern (weich geblendet).
+#[no_mangle]
+pub extern "C" fn tc_set_user_pan(user_id: i64, pan: f32) {
+    with_core!(c, (), {
+        let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+        c.state.inner.lock().user_pans.insert(user_id, pan);
+    })
+}
+
+/// Nur zuhören: vor dem Raumbeitritt gesetzt, bleibt das Mikrofon zu.
+#[no_mangle]
+pub extern "C" fn tc_set_listen_only(on: c_int) {
+    with_core!(c, (), { c.state.inner.lock().listen_only = on != 0 })
 }
 
 #[no_mangle]

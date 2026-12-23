@@ -243,11 +243,16 @@ fn pre_handle_message(msg: &Message, state: &Arc<AppState>) {
                     inner.audio_id = ack.audio_id;
                     let already_capturing = inner.capturing;
                     let input_device = inner.input_device.clone();
+                    let listen_only = inner.listen_only;
                     drop(inner);
 
                     // Auto-start capture if not already running.
                     // C1: Stream auf einem Owner-Thread halten (kein mem::forget-Leak).
-                    if !already_capturing {
+                    // Beim reinen Zuhören bleibt das Mikrofon zu; ein leeres
+                    // Paket genügt, damit der Server unsere UDP-Adresse kennt.
+                    if listen_only {
+                        crate::net::udp_client::announce(state.clone());
+                    } else if !already_capturing {
                         let rt = tokio::runtime::Handle::current();
                         match crate::audio::capture::start_capture_owned(state.clone(), input_device, rt) {
                             Ok((shutdown_tx, stop_tx)) => {

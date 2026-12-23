@@ -107,7 +107,9 @@ pub async fn start_udp_audio(
 
                 // Misch-Tick: ein 20-ms-Frame aus allen aktiven Quellen mischen.
                 _ = tick => {
-                    let gains: HashMap<u32, f32> = {
+                    // Je Quelle: Verstärkung links und rechts aus Lautstärke
+                    // und Stereoplatz des Nutzers.
+                    let gains: HashMap<u32, Placement> = {
                         let inner = recv_state.inner.lock();
                         sources
                             .keys()
@@ -115,8 +117,8 @@ pub async fn start_udp_audio(
                                 let g = inner
                                     .token_to_user
                                     .get(token)
-                                    .map(|uid| inner.user_volume(*uid))
-                                    .unwrap_or(1.0);
+                                    .map(|uid| Placement::new(inner.user_volume(*uid), inner.user_pan(*uid)))
+                                    .unwrap_or_default();
                                 (*token, g)
                             })
                             .collect()
@@ -129,6 +131,7 @@ pub async fn start_udp_audio(
                     let echo = recv_state.voice_echo.load(std::sync::atomic::Ordering::Relaxed);
                     let mut echo_ref: Vec<i32> = Vec::new();
                     let mut any = false;
+                    let dev_ch = recv_state.inner.lock().playback_device_channels.max(1) as usize;
                     for (key, src) in sources.iter_mut() {
                         // Quelle erst starten, wenn sie genug angepuffert hat.
                         if !src.started {
@@ -140,15 +143,19 @@ pub async fn start_udp_audio(
                         }
                         // Ein Frame entnehmen; ist die Schlange (Jitter) leer,
                         // trägt die Quelle für diesen Tick nichts bei (Stille).
-                        if let Some(frame) = src.queue.pop_front() {
-                            let gain = if key.0 == LOCAL_TOKEN {
-                                1.0
+                        if let Some(mut frame) = src.queue.pop_front() {
+                            let goal = if key.0 == LOCAL_TOKEN {
+                                Placement::default()
                             } else {
-                                gains.get(&key.0).copied().unwrap_or(1.0)
+                                gains.get(&key.0).copied().unwrap_or_default()
                             };
-                            mix_add(&mut mix, &frame, gain);
+                            // Vom vorigen Wert weich hinüberblenden, damit
+                            // bewegte Nutzer nicht knacken.
+                            place(&mut frame, dev_ch, src.placement.unwrap_or(goal), goal);
+                            src.placement = Some(goal);
+                            mix_add(&mut mix, &frame);
                             if echo && *key != LOOPBACK_KEY {
-                                mix_add(&mut echo_ref, &frame, gain);
+                                mix_add(&mut echo_ref, &frame);
                             }
                             any = true;
                         }
@@ -157,7 +164,6 @@ pub async fn start_udp_audio(
                     if !echo_ref.is_empty() {
                         let samples: Vec<i16> =
                             echo_ref.iter().map(|&v| v.clamp(-32768, 32767) as i16).collect();
-                        let dev_ch = recv_state.inner.lock().playback_device_channels.max(1) as usize;
                         if let Some(vp) = recv_state.voice.lock().as_mut() {
                             vp.process_render(&samples, dev_ch);
                         }
@@ -342,6 +348,67 @@ pub async fn start_udp_audio(
 struct Source {
     queue: std::collections::VecDeque<Vec<i16>>,
     started: bool,
+    /// Zuletzt benutzte Verstärkung/Stereoplatz (Startwert der nächsten Blende).
+    placement: Option<Placement>,
+}
+
+/// Wie eine Quelle ins Stereobild kommt: Verstärkung je Seite und Breite
+/// (1.0 = Stereoquelle unverändert, 0.0 = auf einen Punkt zusammengefasst).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Placement {
+    left: f32,
+    right: f32,
+    width: f32,
+}
+
+impl Default for Placement {
+    fn default() -> Self {
+        Self { left: 1.0, right: 1.0, width: 1.0 }
+    }
+}
+
+impl Placement {
+    /// `pan` von -1.0 (links) bis 1.0 (rechts), gleiche Leistung überall,
+    /// Mitte = unverändert.
+    fn new(gain: f32, pan: f32) -> Self {
+        let pan = if pan.is_finite() { pan.clamp(-1.0, 1.0) } else { 0.0 };
+        if pan == 0.0 {
+            return Self { left: gain, right: gain, width: 1.0 };
+        }
+        let angle = (pan + 1.0) * std::f32::consts::FRAC_PI_4;
+        Self {
+            left: gain * angle.cos() * std::f32::consts::SQRT_2,
+            right: gain * angle.sin() * std::f32::consts::SQRT_2,
+            width: 1.0 - pan.abs(),
+        }
+    }
+}
+
+/// Verstärkung und Stereoplatz auf ein Frame anwenden, linear von `from` nach
+/// `to` geblendet. Bei anderer Kanalzahl als 2 zählt nur die mittlere Lautstärke.
+fn place(frame: &mut [i16], channels: usize, from: Placement, to: Placement) {
+    if from == Placement::default() && to == from {
+        return;
+    }
+    let channels = channels.max(1);
+    let n = (frame.len() / channels).max(1) as f32;
+    let clip = |v: f32| v.clamp(-32768.0, 32767.0) as i16;
+    for (i, f) in frame.chunks_exact_mut(channels).enumerate() {
+        let t = (i + 1) as f32 / n;
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        let (l, r, w) = (mix(from.left, to.left), mix(from.right, to.right), mix(from.width, to.width));
+        if channels == 2 {
+            let mid = (f[0] as f32 + f[1] as f32) / 2.0;
+            let side = (f[0] as f32 - f[1] as f32) / 2.0 * w;
+            f[0] = clip((mid + side) * l);
+            f[1] = clip((mid - side) * r);
+        } else {
+            let g = ((l * l + r * r) / 2.0).sqrt();
+            for s in f.iter_mut() {
+                *s = clip(*s as f32 * g);
+            }
+        }
+    }
 }
 
 /// Ein 20-ms-Frame in die Schlange der Quelle legen (Schlange bei Bedarf neu
@@ -356,6 +423,7 @@ fn enqueue_frame(
     let src = sources.entry(key).or_insert_with(|| Source {
         queue: std::collections::VecDeque::new(),
         started: false,
+        placement: None,
     });
     src.queue.push_back(frame);
     while src.queue.len() > max_queue {
@@ -363,20 +431,14 @@ fn enqueue_frame(
     }
 }
 
-/// Ein Frame (skaliert mit `gain`) in den Misch-Akkumulator addieren
-/// (resize bei Bedarf). Begrenzung erfolgt erst in `mix_to_bytes`.
-fn mix_add(mix: &mut Vec<i32>, frame: &[i16], gain: f32) {
+/// Ein Frame in den Misch-Akkumulator addieren (resize bei Bedarf).
+/// Begrenzung erfolgt erst in `mix_to_bytes`.
+fn mix_add(mix: &mut Vec<i32>, frame: &[i16]) {
     if mix.len() < frame.len() {
         mix.resize(frame.len(), 0);
     }
-    if (gain - 1.0).abs() < f32::EPSILON {
-        for (i, &s) in frame.iter().enumerate() {
-            mix[i] += s as i32;
-        }
-    } else {
-        for (i, &s) in frame.iter().enumerate() {
-            mix[i] += (s as f32 * gain) as i32;
-        }
+    for (i, &s) in frame.iter().enumerate() {
+        mix[i] += s as i32;
     }
 }
 
@@ -460,6 +522,34 @@ pub fn convert_channels(data: &[u8], from_ch: u16, to_ch: u16) -> Vec<u8> {
     output
 }
 
+/// Dem Server beim reinen Zuhören die eigene UDP-Adresse bekannt machen und
+/// das NAT-Mapping offen halten: alle fünf Sekunden ein Paket ohne Nutzdaten,
+/// solange Verbindung und Sitzung bestehen und kein Mikrofon läuft.
+pub fn announce(state: Arc<AppState>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let mine = state.connect_gen.load(SeqCst) + 1;
+    if state.announcing.swap(mine, SeqCst) == mine {
+        return; // läuft für diese Verbindung schon
+    }
+    tokio::spawn(async move {
+        let mut seq = 0u32;
+        loop {
+            let (socket, addr, token) = {
+                let inner = state.inner.lock();
+                (inner.udp_socket.clone(), inner.server_udp_addr.clone(), inner.session_token)
+            };
+            let (Some(socket), Some(addr), Some(token)) = (socket, addr, token) else { break };
+            if state.connect_gen.load(SeqCst) + 1 != mine || state.inner.lock().capturing {
+                break;
+            }
+            let _ = send_audio_packet(&socket, &addr, token, seq, 0, 48000, 0, 1, crate::protocol::SOURCE_MIC, &[]).await;
+            seq = seq.wrapping_add(1);
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        }
+        let _ = state.announcing.compare_exchange(mine, 0, SeqCst, SeqCst);
+    });
+}
+
 /// Send audio data to the server via UDP.
 #[allow(clippy::too_many_arguments)]
 pub async fn send_audio_packet(
@@ -480,4 +570,47 @@ pub async fn send_audio_packet(
         .await
         .map_err(|e| format!("UDP send failed: {}", e))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn centre_keeps_the_signal() {
+        let mut f = vec![1000, -500, 20, 30];
+        place(&mut f, 2, Placement::new(1.0, 0.0), Placement::new(1.0, 0.0));
+        assert_eq!(f, vec![1000, -500, 20, 30]);
+    }
+
+    #[test]
+    fn hard_pan_leaves_the_other_side_silent() {
+        for (pan, loud, quiet) in [(-1.0, 0, 1), (1.0, 1, 0)] {
+            let p = Placement::new(1.0, pan);
+            let mut f = vec![1000i16; 8];
+            place(&mut f, 2, p, p);
+            for c in f.chunks_exact(2) {
+                assert!((c[loud] - 1414).abs() <= 1 && c[quiet].abs() <= 1, "{:?}", c);
+            }
+        }
+    }
+
+    #[test]
+    fn pan_keeps_the_power() {
+        for pan in [-0.7f32, -0.2, 0.4, 0.9] {
+            let p = Placement::new(0.5, pan);
+            assert!((p.left * p.left + p.right * p.right - 0.5).abs() < 1e-5);
+        }
+        assert_eq!(Placement::new(1.0, f32::NAN), Placement::default());
+    }
+
+    #[test]
+    fn changes_are_blended_within_a_frame() {
+        let mut f = vec![10000i16; 960 * 2];
+        place(&mut f, 2, Placement::new(1.0, -1.0), Placement::new(1.0, 1.0));
+        for w in f.chunks_exact(2).collect::<Vec<_>>().windows(2) {
+            assert!((w[0][0] - w[1][0]).abs() < 40 && (w[0][1] - w[1][1]).abs() < 40);
+        }
+        assert!(f[0] > 14000 && f[1919] > 14000);
+    }
 }

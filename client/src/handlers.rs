@@ -319,12 +319,8 @@ pub fn handle(ctx: &Ctx, msg: Message) {
             if let (Some(rid), Some(user)) = (room_id, user) {
                 let (announce, room_name) = {
                     let mut inner = ctx.app.inner.lock();
-                    if let Some(room) = inner.rooms.iter_mut().find(|r| r.id == rid) {
-                        room.users.retain(|u| u.id != user.id);
-                        room.users.push(user.clone());
-                    }
                     // Neuer Nutzer bringt sein Token mit → Zuordnung aktualisieren.
-                    inner.rebuild_token_map();
+                    inner.add_room_user(rid, user.clone());
                     (inner.current_room_id == Some(rid), inner.room_name(rid))
                 };
                 rebuild_tree(ctx);
@@ -343,10 +339,7 @@ pub fn handle(ctx: &Ctx, msg: Message) {
                 let (announce, nick, room_name) = {
                     let mut inner = ctx.app.inner.lock();
                     let nick = inner.nickname_of(uid);
-                    if let Some(room) = inner.rooms.iter_mut().find(|r| r.id == rid) {
-                        room.users.retain(|u| u.id != uid);
-                    }
-                    inner.rebuild_token_map();
+                    inner.remove_room_user(rid, uid);
                     (inner.current_room_id == Some(rid), nick, inner.room_name(rid))
                 };
                 rebuild_tree(ctx);

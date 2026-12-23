@@ -59,7 +59,13 @@ int         tc_get_mute(void);
 void        tc_set_deafen(int deafened);
 int         tc_get_deafen(void);
 void        tc_set_volume(float gain);
-void        tc_set_user_volume(int64_t user_id, float gain);
+void        tc_set_user_volume(int64_t user_id, float gain);   /* 0..2, nur lokal */
+/* Platz im Stereobild, nur lokal: -1 ganz links, 0 Mitte, 1 ganz rechts.
+ * Laufend änderbar (z. B. für Figuren, die sich in einem Raum bewegen). */
+void        tc_set_user_pan(int64_t user_id, float pan);
+/* 1 = nur zuhören. VOR dem Raumbeitritt setzen: das Mikrofon wird dann gar
+ * nicht geöffnet (anders als bei tc_set_mute). */
+void        tc_set_listen_only(int on);
 int         tc_set_input_device(const char* name_or_null);
 int         tc_list_input_devices(char* buf, int cap);   /* JSON ["name",...] */
 
